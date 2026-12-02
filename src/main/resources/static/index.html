@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeVibe · Repository Console</title>
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="/" class="brand"><span class="logo" aria-hidden="true">◈</span> DeVibe</a>
+  <span class="environment"><i></i> Local workspace</span>
+</header>
+<div class="layout">
+  <aside>
+    <div class="workspace"><span class="avatar" aria-hidden="true">D</span><div><strong>DeVibe workspace</strong><small>Personal workspace</small></div></div>
+    <nav aria-label="Workspace">
+      <a href="#overview" class="selected"><span aria-hidden="true">▦</span> Overview</a>
+      <a href="#scan"><span aria-hidden="true">⌘</span> Repository scan</a>
+    </nav>
+  </aside>
+  <main id="overview">
+    <div class="breadcrumb">Workspace <span>/</span> Overview</div>
+    <section class="hero" aria-labelledby="heading">
+      <div class="hero-content"><h1 id="heading">Deployment workspace</h1><p>Inspect a GitHub repository and see the files DeVibe can use to prepare a deployment.</p></div>
+      <div class="hero-mark" aria-hidden="true">◈</div>
+    </section>
+    <div class="panels">
+      <section class="panel" id="scan">
+        <h2>Connect a repository</h2>
+        <p>Start with a public GitHub repository.</p>
+        <form id="scan-form">
+          <label for="repository">Repository URL</label>
+          <input id="repository" name="repository" type="url" placeholder="https://github.com/owner/repository" required>
+          <button id="submit" type="submit">Analyze repository</button>
+        </form>
+        <p class="error" role="alert" id="error" hidden></p>
+      </section>
+      <section class="panel stages">
+        <h2>Deployment pipeline</h2>
+        <ol>
+          <li><span class="step active"></span><div><strong>Repository analysis</strong><small>Available</small></div></li>
+          <li><span class="step"></span><div><strong>Container build and health</strong><small>Planned</small></div></li>
+          <li><span class="step"></span><div><strong>Cloud deployment</strong><small>Planned</small></div></li>
+        </ol>
+      </section>
+    </div>
+    <section class="panel results" aria-labelledby="results-heading">
+      <h2 id="results-heading">Scan results</h2>
+      <p id="status" role="status">Analyze a repository to see its branch, commit, and detected files.</p>
+      <div id="results" hidden></div>
+    </section>
+  </main>
+</div>
+</body>
+</html>
