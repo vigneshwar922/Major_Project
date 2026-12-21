@@ -148,3 +148,22 @@ dialog .error { background: #fff1f1; border-radius: 7px; color: #92273a; padding
   .metric { padding: 10px 12px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+.page-panels { display: grid; gap: 16px; margin-top: 16px; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.config-form { display: grid; gap: 16px; padding: 21px; max-width: 760px; }
+.config-form label { display: grid; gap: 7px; font-size: .88rem; font-weight: 650; }
+.config-form input, .config-form select { width: 100%; min-width: 0; min-height: 42px; border: 1px solid #dcd1e9; border-radius: 7px; background: #fff; color: inherit; padding: 9px 10px; font: inherit; }
+.config-form .button { justify-self: start; white-space: normal; }
+.config-evidence { display: grid; gap: 6px; padding: 14px; background: #f8f6fb; border-radius: 9px; }
+.config-evidence strong { font-size: .88rem; }
+.config-evidence p, .config-form > p { font-size: .86rem; }
+.config-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 480px) { .config-fields { grid-template-columns: 1fr; } }
+.config-form .cloud-option { display: flex; flex-wrap: wrap; align-items: center; }
+.config-form .cloud-option input { width: 17px; min-height: 17px; }
+.deployment-error { padding: 12px; color: #92273a !important; background: #fff1f1; border-radius: 7px; font-size: .88rem; }
+.scan-list button.selected-job { background: #f0eafb; }
+.job-details { padding: 18px; display: grid; gap: 12px; }
+.job-details .button { justify-self: start; }
+.job-logs { white-space: pre-wrap; overflow-wrap: anywhere; background: #201a30; color: #e7e1ff; padding: 14px; border-radius: 8px; max-height: 480px; overflow: auto; font-size: .8rem; margin: 0; }
