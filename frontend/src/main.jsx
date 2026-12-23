@@ -6,6 +6,7 @@ import {
   ScanLine, Search, X,
 } from 'lucide-react';
 import './styles.css';
+import AuthPage from './AuthPage.jsx';
 
 const storageKey = 'devibe.repository-scans.v1';
 const example = 'https://github.com/spring-guides/gs-spring-boot';
@@ -38,10 +39,12 @@ function validScan(scan) {
       && Array.isArray(candidate.files) && candidate.files.every(file => typeof file === 'string'));
 }
 
-function readHistory() {
+function readHistory(account) {
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    return Array.isArray(saved) ? saved.filter(validScan).slice(0, 20) : [];
+    const accountKey = `${storageKey}.${account.email}`;
+    const legacy = account.primary ? localStorage.getItem(storageKey) : null;
+    const saved = JSON.parse(localStorage.getItem(accountKey) || legacy || '[]');
+    return Array.isArray(saved) ? saved.filter(validScan).slice(0, 100) : [];
   } catch {
     return [];
   }
@@ -84,15 +87,16 @@ function ScanDialog({ dialogRef, onScan, request }) {
     try {
       const response = await fetch('/api/repositories/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-DeVibe-Request': '1' },
         body: JSON.stringify({ repositoryUrl: url.trim() }),
         signal: controller.signal,
       });
       const data = await response.json().catch(() => null);
       if (controller.signal.aborted) return;
+      if (response.status === 401) window.dispatchEvent(new Event('devibe:unauthorized'));
       if (!response.ok) throw new Error(data?.detail || 'The repository scan failed. Check that the Spring Boot API is running.');
       if (!validScan(data)) throw new Error('The API returned an unexpected scan result.');
-      onScan({ ...data, scannedAt: new Date().toISOString() });
+      onScan({ ...data, scannedAt: data.scannedAt || new Date().toISOString() });
       setUrl('');
       dialogRef.current?.close();
     } catch (cause) {
@@ -113,7 +117,7 @@ function ScanDialog({ dialogRef, onScan, request }) {
       <button type="button" className="icon-button" aria-label="Close repository scan" onClick={() => dialogRef.current.close()}><X size={20} /></button>
     </div>
     <h2 id="scan-title">Connect a repository</h2>
-    <p>Enter a public GitHub URL to inspect its default branch.</p>
+    <p>Enter a public GitHub URL. DeVibe verifies and retrieves the exact revision, then inspects its application files.</p>
     <form onSubmit={submit} aria-busy={busy}>
       <label htmlFor="repo-url">GitHub repository URL</label>
       <input id="repo-url" type="url" value={url} onChange={event => setUrl(event.target.value)} required
@@ -164,8 +168,14 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
   const scan = history.includes(chosenScan) ? chosenScan : history[0];
   const [directory, setDirectory] = useState('');
   const candidate = scan?.candidates.find(item => item.directory === directory) ?? scan?.candidates[0];
+  const recommendation = candidate?.recommendation;
   const [port, setPort] = useState('8080');
   const [healthPath, setHealthPath] = useState('/');
+  useEffect(() => {
+    const defaultPort = candidate?.files.includes('package.json') ? 3000 : candidate?.files.includes('requirements.txt') ? 8000 : 8080;
+    setPort(String(recommendation?.containerPort ?? defaultPort));
+    setHealthPath(recommendation?.healthPath ?? '/');
+  }, [scan, candidate, recommendation]);
   const [publishCloud, setPublishCloud] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -189,7 +199,9 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
       appDirectory: candidate.directory,
       detectedFiles: candidate.files,
       technologyCandidates: technologies,
-      dockerfileMode: candidate.files.includes('Dockerfile') ? 'reuse' : 'generate',
+      dockerfileMode: recommendation?.dockerfileMode ?? (candidate.files.includes('Dockerfile') ? 'reuse' : 'generate'),
+      buildCommand: recommendation?.buildCommand ?? null,
+      runCommand: recommendation?.runCommand ?? null,
       containerPort: Number(port),
       healthPath,
       status: 'DRAFT',
@@ -204,7 +216,7 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
     try {
       const job = await api('/api/deployments', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-DeVibe-Request': '1' },
         body: JSON.stringify({
           repositoryUrl: `https://github.com/${scan.repository}`,
           commitSha: scan.commitSha, appDirectory: candidate.directory,
@@ -236,7 +248,14 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
         </label>
         <div className="config-evidence"><strong>Detected technology markers</strong><p>{technologies.join(', ') || 'Dockerfile or unknown runtime'}</p>
           <div className="file-list">{candidate.files.map(file => <code key={file}>{file}</code>)}</div>
-          <p>Dockerfile strategy: {candidate.files.includes('Dockerfile') ? 'Reuse existing Dockerfile' : 'Generate Dockerfile'}</p>
+          <p>Dockerfile strategy: {recommendation?.dockerfileMode === 'review' ? 'Review required' : candidate.files.includes('Dockerfile') ? 'Reuse existing Dockerfile' : 'Generate Dockerfile'}</p>
+          {recommendation && <div className="recommendation-details">
+            <strong>{recommendation.profile}</strong>
+            {recommendation.buildCommand && <p>Build <code>{recommendation.buildCommand}</code></p>}
+            {recommendation.runCommand && <p>Run <code>{recommendation.runCommand}</code></p>}
+            <p>{recommendation.note}</p>
+          </div>}
+          {!recommendation && <p>Rescan this repository to refresh its deployment recommendations.</p>}
         </div>
         <div className="config-fields">
           <label>Container port<input type="number" min="1" max="65535" required value={port} onChange={event => setPort(event.target.value)} /></label>
@@ -246,7 +265,7 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
         <label className="cloud-option"><input type="checkbox" checked={publishCloud} onChange={event => setPublishCloud(event.target.checked)} disabled={!cloudConfigured} /> Publish to public Cloud Run service {cloudConfigured ? '' : '(not configured)'}</label>
         {error && <p role="alert" className="deployment-error">{error}</p>}
         <div className="detail-actions">
-          <button className="button primary" type="submit" disabled={busy}>{busy ? 'Submitting…' : 'Deploy application'}</button>
+          <button className="button primary" type="submit" disabled={busy || recommendation?.dockerfileMode === 'review'}>{busy ? 'Submitting…' : 'Deploy application'}</button>
           <button className="button secondary" type="button" onClick={exportPlan}><Download size={16} /> Export draft</button>
         </div>
       </> : <p>No supported file markers were detected. Choose another repository scan.</p>}
@@ -255,7 +274,8 @@ function DeploymentConfiguration({ history, chosenScan, onChooseScan, onNewScan,
 }
 
 async function api(path, options) {
-  const response = await fetch(path, options);
+  const response = await fetch(path, { ...options, headers: { ...options?.headers, 'X-DeVibe-Request': '1' } });
+  if (response.status === 401) window.dispatchEvent(new Event('devibe:unauthorized'));
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) throw new Error(data?.detail || 'Could not reach the deployment API.');
   return data;
@@ -264,6 +284,8 @@ async function api(path, options) {
 function Deployments({ jobs, selectedId, onSelect, refresh, error }) {
   const selected = jobs.find(job => job.id === selectedId) ?? jobs[0];
   const [logs, setLogs] = useState('');
+  const [events, setEvents] = useState([]);
+  const [eventsError, setEventsError] = useState('');
   const [actionError, setActionError] = useState('');
   const [stopping, setStopping] = useState(false);
   useEffect(() => {
@@ -275,9 +297,18 @@ function Deployments({ jobs, selectedId, onSelect, refresh, error }) {
         if (active) setLogs(result.logs);
       } catch (cause) { if (active) setLogs(cause.message); }
     }
+    async function loadEvents() {
+      try {
+        const result = await api(`/api/deployments/${selected.id}/events`);
+        if (active) { setEvents(result); setEventsError(''); }
+      } catch (cause) { if (active) setEventsError(cause.message); }
+    }
+    function refreshDetails() { loadLogs(); loadEvents(); }
     setLogs('');
-    loadLogs();
-    const interval = setInterval(loadLogs, 4000);
+    setEvents([]);
+    setEventsError('');
+    refreshDetails();
+    const interval = setInterval(refreshDetails, 4000);
     return () => { active = false; clearInterval(interval); };
   }, [selected?.id, selected?.status]);
 
@@ -304,20 +335,42 @@ function Deployments({ jobs, selectedId, onSelect, refresh, error }) {
       <div className="job-details">
         <p>{selected.request.appDirectory} · Port {selected.request.containerPort}</p>
         {selected.url && <a className="button primary" href={selected.url} target="_blank" rel="noreferrer">Open application <ArrowUpRight size={16} /></a>}
-        {['RUNNING', 'DEPLOYED', 'FAILED'].includes(selected.status) && <button className="button secondary" disabled={stopping} onClick={stop}>Stop deployment</button>}
+        {['RUNNING', 'DEPLOYED', 'UNHEALTHY', 'FAILED'].includes(selected.status) && <button className="button secondary" disabled={stopping} onClick={stop}>Stop deployment</button>}
         {actionError && <p role="alert" className="deployment-error">{actionError}</p>}
+        <h3>Deployment timeline</h3>
+        {eventsError && <p role="alert" className="deployment-error">{eventsError}</p>}
+        <ol className="deployment-timeline">{events.map((event, index) => <li key={`${event.recordedAt}-${index}`}>
+          <span className="timeline-dot" /><div><strong>{event.status.replaceAll('_', ' ')}</strong><p>{event.message}</p><small>{new Date(event.recordedAt).toLocaleString()}</small></div>
+        </li>)}</ol>
         <h3>Deployment logs</h3><pre className="job-logs">{logs || 'Waiting for output…'}</pre>
       </div>
     </section>}
   </div>;
 }
 
-function App() {
-  const [history, setHistory] = useState(readHistory);
+function App({ account, onSignout }) {
+  const [history, setHistory] = useState(() => readHistory(account));
+  const [historyError, setHistoryError] = useState('');
   const [jobs, setJobs] = useState([]);
   const [selectedJob, setSelectedJob] = useState(null);
   const [jobError, setJobError] = useState('');
   const [cloudConfigured, setCloudConfigured] = useState(false);
+
+  async function refreshHistory() {
+    try {
+      const remote = await api('/api/repositories');
+      if (!Array.isArray(remote) || !remote.every(validScan)) throw new Error('Invalid repository history response.');
+      setHistory(previous => {
+        const records = new Map();
+        for (const scan of [...remote, ...previous]) {
+          const key = scan.id || `${scan.repository}:${scan.commitSha}:${scan.scannedAt}`;
+          if (!records.has(key)) records.set(key, scan);
+        }
+        return [...records.values()].sort((a, b) => (b.scannedAt || '').localeCompare(a.scannedAt || '')).slice(0, 100);
+      });
+      setHistoryError('');
+    } catch (cause) { setHistoryError(cause.message); }
+  }
 
   async function refreshJobs() {
     try { setJobs(await api('/api/deployments')); setJobError(''); }
@@ -326,6 +379,7 @@ function App() {
 
   useEffect(() => {
     refreshJobs();
+    refreshHistory();
     api('/api/deployments/capabilities').then(data => setCloudConfigured(data.cloudConfigured)).catch(() => {});
     const interval = setInterval(refreshJobs, 4000);
     return () => clearInterval(interval);
@@ -347,7 +401,7 @@ function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(history));
+      localStorage.setItem(`${storageKey}.${account.email}`, JSON.stringify(history));
     } catch {
       // History remains available in memory if browser storage is disabled.
     }
@@ -378,7 +432,7 @@ function App() {
   }
 
   function saveScan(scan) {
-    setHistory(previous => [scan, ...previous].slice(0, 20));
+    setHistory(previous => [scan, ...previous.filter(item => item.id !== scan.id || !scan.id)].slice(0, 100));
     setQuery('');
     setNotice(`Scan complete for ${scan.repository}.`);
     setChosenScan(scan);
@@ -404,7 +458,7 @@ function App() {
     <div className="main-shell">
       <header className="topbar">
         <div className="breadcrumb"><span>Workspace</span><ChevronRight size={15} /><strong>{pages[page].title}</strong></div>
-        <button className="button primary" onClick={() => openScan()}><Plus size={18} /> <span>New scan</span></button>
+        <div className="auth-session"><span className="auth-session-email" title={account.email}>{account.email}</span><button className="button secondary" onClick={onSignout}>Sign out</button><button className="button primary" onClick={() => openScan()}><Plus size={18} /> <span>New scan</span></button></div>
       </header>
       <main>
         <div className="page-heading"><h1>{pages[page].title}</h1><p>{pages[page].description}</p></div>
@@ -433,10 +487,11 @@ function App() {
         <div className={page === 'overview' ? 'lower-grid' : 'page-panels'}>
           {['overview', 'repositories'].includes(page) && <section className="panel">
             <div className="panel-heading">
-              <div><h2>Repository scans</h2><p>Recent analysis in this browser.</p></div>
+              <div><h2>Repository scans</h2><p>Repository analysis saved to your workspace.</p></div>
               <label className="search"><Search size={16} /><input aria-label="Filter scans by repository or branch" placeholder="Filter scans" value={query} onChange={event => setQuery(event.target.value)} /></label>
             </div>
             <div className="sr-only" role="status">{notice}</div>
+            {historyError && <div className="deployment-error" role="alert">{historyError} <button className="text-button" onClick={refreshHistory}>Retry history</button></div>}
             {history.length === 0 ? <div className="empty">
               <div className="tile purple"><FolderGit2 size={22} /></div>
               <h3>No repository scans yet</h3>
@@ -467,4 +522,47 @@ function App() {
   </div>;
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+function AuthenticatedApp() {
+  const [session, setSession] = useState(null);
+  const [error, setError] = useState('');
+
+  async function refresh() {
+    setError('');
+    try {
+      const response = await fetch('/api/auth/session');
+      if (!response.ok) throw new Error('Could not check the workspace session.');
+      setSession(await response.json());
+    } catch (cause) {
+      setError(cause.message);
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+    window.addEventListener('devibe:unauthorized', refresh);
+    return () => window.removeEventListener('devibe:unauthorized', refresh);
+  }, []);
+
+  async function signout() {
+    try {
+      const response = await fetch('/api/auth/signout', { method: 'POST', headers: { 'X-DeVibe-Request': '1' } });
+      if (!response.ok) throw new Error('Unable to sign out. Try again.');
+      setSession(await response.json());
+      window.location.hash = 'signin';
+    } catch (cause) {
+      setError(cause.message);
+    }
+  }
+
+  function signedIn(data) {
+    setSession(data);
+    if (['#signin', '#signup', ''].includes(window.location.hash)) window.location.hash = 'overview';
+  }
+
+  if (error || !session) return <div className="auth-loading"><div><Layers3 size={32} /><strong>{error || 'Loading DeVibe…'}</strong>{error && <button className="button primary" onClick={refresh}>Try again</button>}</div></div>;
+  return session.authenticated
+    ? <App key={session.email} account={session} onSignout={signout} />
+    : <AuthPage onAuthenticated={signedIn} onRefresh={refresh} />;
+}
+
+createRoot(document.getElementById('root')).render(<AuthenticatedApp />);

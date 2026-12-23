@@ -1,10 +1,10 @@
 # DeVibe
 
-A Spring Boot and React platform for repository analysis and container deployment. DeVibe analyzes public GitHub repositories, prepares a Docker build from a selected application directory, builds and runs the image, checks HTTP readiness, and displays status and logs. Deployment records are stored in the local .devibe directory.
+A Spring Boot and React platform for repository analysis and container deployment. DeVibe analyzes public GitHub repositories, prepares a Docker build from a selected application directory, builds and runs the image, checks HTTP readiness, and displays status and logs. Deployment records, status transitions, and recent log snapshots are stored in an embedded H2 database at `.devibe/deployments.mv.db`. Existing JSON deployment records are imported automatically. Repository scans are also stored in H2 per account. Verified source revisions are checked out under `.devibe/repositories/`; deployment source checkouts and live build logs are kept in per-deployment directories.
 
 ## Start locally
 
-Install JDK 21, Maven, Node.js, Git, and Docker Desktop (or a compatible Docker engine). Start Docker before deploying and use repositories you trust. The platform runs on the loopback interface.
+Install JDK 21, Maven, Node.js, and Git for repository analysis and configuration. Install Docker Desktop (or a compatible Docker engine) before executing deployments and use repositories you trust. The platform runs on the loopback interface.
 
 From the project directory:
 
@@ -21,7 +21,7 @@ printf 'DEVIBE_API_TARGET=http://127.0.0.1:8081\n' > .env.local
 npm run dev
 ```
 
-Open Vite's Local URL. Select New scan, enter a public repository URL, choose the application directory in Pipeline, review its port and HTTP health path, and click Deploy application. Deployments shows status, build/container logs, the healthy application URL, and a stop action.
+Open Vite's Local URL. On the first visit, select Sign up and create the workspace account using an email and a password of at least 6 characters. Subsequent visits require sign-in. Select New scan and enter a public repository URL. DeVibe verifies the default-branch commit, clones it, inspects application manifests, and saves the scan. Choose the application directory in Pipeline, review its port and HTTP health path, and click Deploy application. Deployments shows status, a persisted deployment timeline, build/container logs, the healthy application URL, and a stop action. Active deployments are monitored periodically and three failed HTTP checks mark an application unhealthy. Healthy responses restore its running or deployed status.
 
 ## Supported application profiles
 
@@ -46,11 +46,16 @@ The account needs permission to push images, create public Cloud Run services, a
 
 ## API
 
+API requests require an authenticated session. Use the React sign-in page to establish it. Mutating requests also require the header `X-DeVibe-Request: 1`. Local password hashes are stored under `.devibe/account.json` and `.devibe/accounts/`. Deployment records and repository scan history are scoped to each account. Existing browser-local scan history remains visible in the dashboard.
+
+
 - POST /api/repositories/analyze
+- GET /api/repositories
 - POST /api/deployments
 - GET /api/deployments
 - GET /api/deployments/{id}
 - GET /api/deployments/{id}/logs
+- GET /api/deployments/{id}/events
 - POST /api/deployments/{id}/stop
 - GET /api/deployments/capabilities
 

@@ -7,7 +7,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -22,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import jakarta.annotation.PreDestroy;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.annotation.*;
@@ -34,39 +34,50 @@ class DeploymentController {
     record Request(String repositoryUrl, String commitSha, String appDirectory,
                    int containerPort, String healthPath, boolean publishCloud) {}
     record Job(String id, Request request, String status, String message,
-               String url, String createdAt) {}
+               String url, String createdAt, String owner) {}
     private static final Pattern REPO = Pattern.compile("https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+");
     private final Path storage = Path.of(System.getProperty("devibe.storage", ".devibe")).toAbsolutePath();
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
+    private final Map<String, Integer> healthFailures = new ConcurrentHashMap<>();
     private final Semaphore capacity = new Semaphore(8);
     private final java.util.concurrent.ExecutorService workers = Executors.newFixedThreadPool(2);
     private final java.util.concurrent.ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
-    private final ObjectMapper json;
+    private final DeploymentStore store;
+    private final AuthController auth;
+    private final RepositoryService repositories;
+    private final DeploymentConfigService config;
     private final String registry = System.getenv("DEVIBE_CLOUD_REGISTRY");
     private final String region = System.getenv("DEVIBE_CLOUD_REGION");
     private final String project = System.getenv("DEVIBE_CLOUD_PROJECT");
 
-    DeploymentController(ObjectMapper json) throws IOException {
-        this.json = json;
+    DeploymentController(ObjectMapper json, AuthController auth, RepositoryService repositories, DeploymentConfigService config, DeploymentStore store) throws IOException {
+        this.store = store;
+        this.auth = auth;
+        this.repositories = repositories;
+        this.config = config;
         Files.createDirectories(storage);
+        for (Job job : store.load()) jobs.put(job.id(), job);
         try (var directories = Files.list(storage)) {
             for (Path directory : directories.filter(Files::isDirectory).toList()) {
                 Path state = directory.resolve("job.json");
                 if (!Files.isRegularFile(state)) continue;
                 Job job = json.readValue(state.toFile(), Job.class);
-                jobs.put(job.id(), job);
-                if (!List.of("RUNNING", "DEPLOYED", "FAILED", "STOPPED").contains(job.status())) {
-                    update(job.id(), "FAILED", "Server restarted during operation. Stop this deployment to clean up resources.", null);
-                }
+                if (!jobs.containsKey(job.id())) save(job);
+            }
+        }
+        for (Job job : jobs.values()) {
+            if (!List.of("RUNNING", "DEPLOYED", "UNHEALTHY", "FAILED", "STOPPED").contains(job.status())) {
+                update(job.id(), "FAILED", "Server restarted during operation. Stop this deployment to clean up resources.", null);
             }
         }
         monitor.scheduleWithFixedDelay(this::monitorContainers, 10, 15, TimeUnit.SECONDS);
     }
 
     @GetMapping
-    List<Job> list() {
-        return jobs.values().stream().sorted(Comparator.comparing(Job::createdAt).reversed()).toList();
+    List<Job> list(HttpServletRequest request) {
+        String owner = account(request);
+        return jobs.values().stream().filter(job -> belongsTo(job, owner)).sorted(Comparator.comparing(Job::createdAt).reversed()).toList();
     }
 
     @GetMapping("/capabilities")
@@ -76,11 +87,11 @@ class DeploymentController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.ACCEPTED)
-    Job create(@RequestBody Request request) throws IOException {
+    Job create(@RequestBody Request request, HttpServletRequest servletRequest) throws IOException {
         validate(request);
         if (!capacity.tryAcquire()) throw error(HttpStatus.TOO_MANY_REQUESTS, "Deployment queue is full.");
         String id = UUID.randomUUID().toString();
-        Job job = new Job(id, request, "QUEUED", "Waiting for a worker", null, Instant.now().toString());
+        Job job = new Job(id, request, "QUEUED", "Waiting for a worker", null, Instant.now().toString(), account(servletRequest));
         try {
             Files.createDirectories(storage.resolve(id));
             save(job);
@@ -96,18 +107,42 @@ class DeploymentController {
     }
 
     @GetMapping("/{id}")
-    Job get(@PathVariable String id) {
+    Job get(@PathVariable String id, HttpServletRequest request) {
+        return ownedJob(id, request);
+    }
+
+    private String account(HttpServletRequest request) {
+        return (String) request.getSession(false).getAttribute(AuthController.ACCOUNT);
+    }
+
+    private boolean belongsTo(Job job, String email) {
+        return email.equals(job.owner() == null ? auth.primaryEmail() : job.owner());
+    }
+
+    private Job ownedJob(String id, HttpServletRequest request) {
+        Job job = get(id);
+        if (!belongsTo(job, account(request))) throw error(HttpStatus.NOT_FOUND, "Deployment not found.");
+        return job;
+    }
+
+    private Job get(String id) {
         Job job = jobs.get(id);
         if (job == null) throw error(HttpStatus.NOT_FOUND, "Deployment not found.");
         return job;
     }
 
+    @GetMapping("/{id}/events")
+    List<DeploymentStore.Event> events(@PathVariable String id, HttpServletRequest request) throws IOException {
+        ownedJob(id, request);
+        return store.events(id);
+    }
+
     @GetMapping("/{id}/logs")
-    Map<String, String> logs(@PathVariable String id) throws IOException {
-        Job job = get(id);
+    Map<String, String> logs(@PathVariable String id, HttpServletRequest request) throws IOException {
+        Job job = ownedJob(id, request);
         Path log = directory(job).resolve("build.log");
-        String output = tail(log);
-        if (List.of("RUNNING", "DEPLOYED").contains(job.status())) {
+        String output = Files.exists(log) ? tail(log) : store.logs(job.id());
+        if (List.of("RUNNING", "DEPLOYED", "UNHEALTHY").contains(job.status())) {
             try {
                 output += "\n--- Container logs ---\n" + capture("docker", "logs", "--tail", "100", container(job));
             } catch (Exception exception) {
@@ -118,10 +153,10 @@ class DeploymentController {
     }
 
     @PostMapping("/{id}/stop")
-    synchronized Job stop(@PathVariable String id) throws IOException {
-        Job job = get(id);
+    synchronized Job stop(@PathVariable String id, HttpServletRequest request) throws IOException {
+        Job job = ownedJob(id, request);
         if (job.status().equals("STOPPED")) return job;
-        if (!List.of("RUNNING", "DEPLOYED", "FAILED").contains(job.status())) {
+        if (!List.of("RUNNING", "DEPLOYED", "UNHEALTHY", "FAILED").contains(job.status())) {
             throw error(HttpStatus.CONFLICT, "Wait for the current deployment operation to finish.");
         }
         if (!capacity.tryAcquire()) throw error(HttpStatus.TOO_MANY_REQUESTS, "Deployment queue is full.");
@@ -176,21 +211,10 @@ class DeploymentController {
             update(job.id(), "VERIFYING", "Checking Docker availability", null);
             run(job, 20, "docker", "info");
             update(job.id(), "CLONING", "Fetching exact repository revision", null);
-            Path checkout = directory(job).resolve("source");
-            run(job, 60, "git", "init", checkout.toString());
-            run(job, 180, "git", "-C", checkout.toString(), "-c", "protocol.file.allow=never",
-                    "-c", "credential.helper=", "fetch", "--depth=1", request.repositoryUrl(), request.commitSha());
-            run(job, 60, "git", "-C", checkout.toString(), "checkout", "--detach", "FETCH_HEAD");
-            Path app = checkout.resolve(request.appDirectory()).toRealPath();
-            if (!app.startsWith(checkout.toRealPath()) || !Files.isDirectory(app)) throw new IOException("Application directory is outside the checkout.");
+            Path app = repositories.checkout(request.repositoryUrl(), request.commitSha(), request.appDirectory(),
+                    directory(job).resolve("source"), (timeout, command) -> run(job, timeout, command));
             update(job.id(), "CONFIGURING", "Preparing Dockerfile", null);
-            Path dockerfile = app.resolve("Dockerfile");
-            if (!Files.exists(dockerfile)) {
-                dockerfile = directory(job).resolve("Dockerfile.generated");
-                Files.writeString(dockerfile, DockerTemplates.generate(app, request.containerPort()));
-            } else if (!dockerfile.toRealPath().startsWith(app)) {
-                throw new IOException("Dockerfile must be inside the application directory.");
-            }
+            Path dockerfile = config.prepareDockerfile(app, directory(job), request.containerPort());
             update(job.id(), "BUILDING", "Building application image", null);
             var build = new ArrayList<>(List.of("docker", "build", "-t", container(job), "-f", dockerfile.toString()));
             if (request.publishCloud()) build.addAll(List.of("--platform", "linux/amd64"));
@@ -241,31 +265,55 @@ class DeploymentController {
 
     private void monitorContainers() {
         for (Job job : jobs.values()) {
-            if (!job.status().equals("RUNNING")) continue;
+            if (!List.of("RUNNING", "DEPLOYED", "UNHEALTHY").contains(job.status()) || job.url() == null) {
+                healthFailures.remove(job.id());
+                continue;
+            }
             try {
-                String running = capture("docker", "ps", "--filter",
-                        "name=^/" + container(job) + "$", "--format", "{{.Names}}").strip();
-                if (running.isEmpty()) {
-                    synchronized (this) {
-                        if (get(job.id()).status().equals("RUNNING")) {
-                            update(job.id(), "FAILED", "Application container stopped unexpectedly.", null);
+                if (!job.request().publishCloud()) {
+                    String running = capture("docker", "ps", "--filter",
+                            "name=^/" + container(job) + "$", "--format", "{{.Names}}").strip();
+                    if (running.isEmpty()) {
+                        synchronized (this) {
+                            if (get(job.id()).equals(job)) update(job.id(), "FAILED", "Application container stopped unexpectedly.", null);
                         }
+                        continue;
+                    }
+                }
+                boolean healthy = probeHealth(job.url(), job.request().healthPath());
+                synchronized (this) {
+                    if (!get(job.id()).equals(job)) continue;
+                    if (healthy) {
+                        healthFailures.remove(job.id());
+                        if (job.status().equals("UNHEALTHY")) {
+                            update(job.id(), job.request().publishCloud() ? "DEPLOYED" : "RUNNING",
+                                    "Application health recovered.", job.url());
+                        }
+                    } else if (healthFailures.merge(job.id(), 1, Integer::sum) >= 3
+                            && !job.status().equals("UNHEALTHY")) {
+                        update(job.id(), "UNHEALTHY", "Three consecutive HTTP health checks failed.", job.url());
                     }
                 }
             } catch (Exception ignored) {
-                // A transient Docker connection failure should not mark a running deployment failed.
+                // Retry transient Docker or database errors on the next monitoring cycle.
             }
+        }
+    }
+
+    private boolean probeHealth(String url, String path) throws InterruptedException {
+        try {
+            var probe = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(4)).GET().build();
+            int status = http.send(probe, HttpResponse.BodyHandlers.discarding()).statusCode();
+            return status >= 200 && status < 300;
+        } catch (IOException ignored) {
+            return false;
         }
     }
 
     private void awaitHealth(String url, String path) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
         while (System.nanoTime() < deadline) {
-            try {
-                var probe = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(4)).GET().build();
-                int status = http.send(probe, HttpResponse.BodyHandlers.discarding()).statusCode();
-                if (status >= 200 && status < 300) return;
-            } catch (IOException ignored) { }
+            if (probeHealth(url, path)) return;
             Thread.sleep(2000);
         }
         throw new IOException("Application health check timed out.");
@@ -324,13 +372,12 @@ class DeploymentController {
 
     private synchronized void update(String id, String status, String message, String url) throws IOException {
         Job old = get(id);
-        save(new Job(id, old.request(), status, message, url, old.createdAt()));
+        save(new Job(id, old.request(), status, message, url, old.createdAt(), old.owner()));
     }
 
     private synchronized void save(Job job) throws IOException {
-        Path temp = directory(job).resolve("job.tmp");
-        json.writeValue(temp.toFile(), job);
-        Files.move(temp, directory(job).resolve("job.json"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        Path log = directory(job).resolve("build.log");
+        store.save(job, Files.exists(log) ? tail(log) : store.logs(job.id()));
         jobs.put(job.id(), job);
     }
 
